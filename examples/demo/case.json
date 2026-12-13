@@ -1,0 +1,11 @@
+{
+  "case_id": "DEMO-0001",
+  "task_instruction": "示例（非官方结果）：清洗一张含编码/单位/重复/缺失故障的小表，产出 cleaned.csv 与质量报告。",
+  "files": ["measurements.csv", "data_dictionary.md", "workorder.md"],
+  "output_contract": {
+    "cleaned_table": "cleaned.csv",
+    "quality_report": "quality_report.md",
+    "row_counts": {"in": 0, "out": 0},
+    "field_issues": "field_issues.csv"
+  }
+}

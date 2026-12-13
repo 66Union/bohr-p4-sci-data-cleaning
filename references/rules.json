@@ -1,0 +1,445 @@
+{
+  "schema_version": "1.0.0",
+  "scope": "Data-cleaning fault codes for transcribed published aggregate tables with injected storage/encoding faults. Values are repaired or flagged, never statistically imputed.",
+  "contract": "c2/skill/references/INTERFACE.md §2 规则码；engine.clean() 产出的 change.fault 必须是本文件 fault_codes 的键。",
+  "policy": {
+    "imputation": "forbidden",
+    "population_inference": "forbidden",
+    "nd_lod_as_zero": "forbidden",
+    "unexplained_row_deletion": "forbidden",
+    "outlier_default_action": "flag_only",
+    "change_log_is_authoritative": true
+  },
+  "fault_codes": {
+    "M1_missing_blank": {
+      "code": "M1_missing_blank",
+      "class": "missing",
+      "label_zh": "空白/占位缺失",
+      "action": "清洗值置空，状态记 MISSING，不填补",
+      "basis_hint": "数据字典缺失标记清单声明该 token 为缺失占位；工单要求禁止统计填补",
+      "reversible": true
+    },
+    "M2_not_detected": {
+      "code": "M2_not_detected",
+      "class": "missing",
+      "label_zh": "未检出（删失）",
+      "action": "清洗值置空，状态记 NOT_DETECTED，绝不写成 0",
+      "basis_hint": "检测结果 ND/未检出 ≠ 0；删失值缺少删失模型时不可用于均值",
+      "reversible": true
+    },
+    "M3_below_loq": {
+      "code": "M3_below_loq",
+      "class": "missing",
+      "label_zh": "低于检出/定量限（删失）",
+      "action": "清洗值置空，状态记 BELOW_LOD，保留 raw 供追溯",
+      "basis_hint": "低于检出限/定量限属左删失，数值不可知，不得当作 0 或 LOD 的一半",
+      "reversible": true
+    },
+    "M4_sentinel": {
+      "code": "M4_sentinel",
+      "class": "missing",
+      "label_zh": "哨兵码（-999 类）",
+      "action": "仅当超出字段声明边界或无声明边界时置空并记 MISSING；落在边界内则保留真值",
+      "basis_hint": "仪器/存储缺失码与真实读数不同；判据为字段 [lo,hi] 或物理边界",
+      "reversible": true
+    },
+    "F1_encoding": {
+      "code": "F1_encoding",
+      "class": "encoding",
+      "label_zh": "编码/字节层故障",
+      "action": "按 utf-8-sig→utf-8→gb18030→latin-1 顺序回退解码并记录实际编码；乱码可还原时还原",
+      "basis_hint": "BOM、GBK/UTF-8 互讹（µg/mL→渭g/mL）、替换字符；记录实际使用的编码即为依据",
+      "reversible": true
+    },
+    "F2_invisible": {
+      "code": "F2_invisible",
+      "class": "encoding",
+      "label_zh": "不可见字符/同形标点",
+      "action": "删除 NBSP/ZWSP/软连字符/零宽字符，同形标点（U+2212 等）归一到 ASCII",
+      "basis_hint": "存储层注入的不可见字符不影响语义，删除不改变信息量",
+      "reversible": true
+    },
+    "F3_thousands": {
+      "code": "F3_thousands",
+      "class": "format",
+      "label_zh": "千分位逗号",
+      "action": "去掉千分位分隔符，值不变",
+      "basis_hint": "数值列被 Excel/区域设置写入千分位；逗号后为 3 位且前方成组即判为千分位",
+      "reversible": true
+    },
+    "F4_scientific": {
+      "code": "F4_scientific",
+      "class": "format",
+      "label_zh": "科学计数法/正负号残留",
+      "action": "展开为定点十进制，保留原有效位，不改变量级",
+      "basis_hint": "1.2E+03 与 1200 同值；展开仅为统一书写，指数信息记入 change_log",
+      "reversible": true
+    },
+    "F5_trailing_unit": {
+      "code": "F5_trailing_unit",
+      "class": "format",
+      "label_zh": "数值列混入单位",
+      "action": "剥离单元格内单位文本，数值进入数值列，单位与字段声明比对",
+      "basis_hint": "数据字典声明数值列不应含单位；剥离后单位一致性由 U1/U2 判定",
+      "reversible": true
+    },
+    "F6_fullwidth": {
+      "code": "F6_fullwidth",
+      "class": "encoding",
+      "label_zh": "全角字符",
+      "action": "全角数字/字母/标点/空格转半角（全角空格→半角空格）",
+      "basis_hint": "全角与半角同义不同码位，转半角是存储层修复而非语义修改",
+      "reversible": true
+    },
+    "F7_decimal_comma": {
+      "code": "F7_decimal_comma",
+      "class": "format",
+      "label_zh": "小数逗号",
+      "action": "唯一逗号且后接 1-2 位数字时判为小数点",
+      "basis_hint": "区域设置把小数点写成逗号；后接 3 位数字则改判 F3_thousands",
+      "reversible": true
+    },
+    "F8_date_format": {
+      "code": "F8_date_format",
+      "class": "date",
+      "label_zh": "日期格式不统一",
+      "action": "按声明格式族解析后统一为 ISO YYYY-MM-DD",
+      "basis_hint": "%Y-%m-%d / %Y/%m/%d / %Y.%m.%d / %d-%b-%y / DD/MM/YYYY（DD>12 才判定）/ Excel 序列号",
+      "reversible": true
+    },
+    "F8b_date_unparsed": {
+      "code": "F8b_date_unparsed",
+      "class": "date",
+      "label_zh": "日期无法解析",
+      "action": "不改值；仅在 change_log 留 flag 并计入人工处理",
+      "basis_hint": "解析失败或日/月歧义（两者均 ≤12）时不得猜测，保留原文待人工确认",
+      "reversible": true
+    },
+    "F9_precision": {
+      "code": "F9_precision",
+      "class": "format",
+      "label_zh": "精度/不确定度",
+      "action": "± 误差取主值并把误差写入 notes；超出字典声明小数位只 flag 不四舍五入",
+      "basis_hint": "有效位是实验结果的一部分，任何隐含舍入都等于改数据；误差项单独记录",
+      "reversible": true
+    },
+    "U1_unit_convert": {
+      "code": "U1_unit_convert",
+      "class": "unit",
+      "label_zh": "单位换算（可换算）",
+      "action": "按 decimal 因子换算到字段 canonical unit，保留原始有效位",
+      "basis_hint": "字典/QC 声明该字段单位；mg/L↔µg/mL 1:1、µg/L→mg/L ×0.001、ppm≈mg/L、mM↔µM ×1000",
+      "reversible": true
+    },
+    "U2_unit_mismatch": {
+      "code": "U2_unit_mismatch",
+      "class": "unit",
+      "label_zh": "单位不一致/未声明/歧义",
+      "action": "不换算，保留原值与单位，记入 units[field].from 并计入人工处理",
+      "basis_hint": "跨维度单位、未知单位、字段未声明 canonical、或 mW/MW 大小写歧义时换算不安全",
+      "reversible": true
+    },
+    "D1_exact_dup": {
+      "code": "D1_exact_dup",
+      "class": "duplicate",
+      "label_zh": "完全重复行",
+      "action": "保留信息最全的一条（非空最多→行号最小），其余移除并在 change_log 留痕",
+      "basis_hint": "全字段逐字节相同的记录属同一观测的重复转录",
+      "reversible": true
+    },
+    "D2_near_dup": {
+      "code": "D2_near_dup",
+      "class": "duplicate",
+      "label_zh": "主键近似重复",
+      "action": "主键规范化后相同（或主键相同且数值差<1e-9）视为同一条，保留信息最全者",
+      "basis_hint": "主键大小写/空格/全半角差异是转录故障；合并后仍可回溯原始行号",
+      "reversible": true
+    },
+    "O1_out_of_bounds": {
+      "code": "O1_out_of_bounds",
+      "class": "outlier",
+      "label_zh": "超出声明边界",
+      "action": "只 flag 不改值（写入 outliers[]）；仅当工单明确 remove/winsorize 才处理",
+      "basis_hint": "边界来自数据字典 [lo,hi] 或 QC 规则；默认处置为保留原值待人工复核",
+      "reversible": true
+    },
+    "O2_outlier": {
+      "code": "O2_outlier",
+      "class": "outlier",
+      "label_zh": "分布离群（IQR×3）",
+      "action": "只 flag 不改值；n<8 时不做分布判断",
+      "basis_hint": "无声明边界时以 IQR×3.0 兜底；离群可能是真实极值，禁止删除",
+      "reversible": true
+    },
+    "S1_header_row": {
+      "code": "S1_header_row",
+      "class": "structure",
+      "label_zh": "重复表头行",
+      "action": "删除重复出现的表头行，记 change_log",
+      "basis_hint": "分页/拼接转录会在表体重复表头；该行不是观测记录",
+      "reversible": true
+    },
+    "S2_row_width": {
+      "code": "S2_row_width",
+      "class": "structure",
+      "label_zh": "行宽不齐/空行",
+      "action": "短行补空串、超宽列记 note 并截断、全空行删除",
+      "basis_hint": "行数与表头对齐是表结构契约；补空串不等于填补数据",
+      "reversible": true
+    },
+    "K1_key_normalize": {
+      "code": "K1_key_normalize",
+      "class": "key",
+      "label_zh": "主键规范化",
+      "action": "strip、折叠内部连续空格、全角→半角；大小写保留原值，比较用 lower",
+      "basis_hint": "主键是记录身份，规范化只消除存储差异，不改变标识语义",
+      "reversible": true
+    }
+  },
+  "fault_order": [
+    "M1_missing_blank",
+    "M2_not_detected",
+    "M3_below_loq",
+    "M4_sentinel",
+    "F1_encoding",
+    "F2_invisible",
+    "F3_thousands",
+    "F4_scientific",
+    "F5_trailing_unit",
+    "F6_fullwidth",
+    "F7_decimal_comma",
+    "F8_date_format",
+    "F8b_date_unparsed",
+    "F9_precision",
+    "U1_unit_convert",
+    "U2_unit_mismatch",
+    "D1_exact_dup",
+    "D2_near_dup",
+    "O1_out_of_bounds",
+    "O2_outlier",
+    "S1_header_row",
+    "S2_row_width",
+    "K1_key_normalize"
+  ],
+  "fault_precedence_low_to_high": [
+    "F1_encoding",
+    "F2_invisible",
+    "F6_fullwidth",
+    "F3_thousands",
+    "F7_decimal_comma",
+    "F4_scientific",
+    "F9_precision",
+    "K1_key_normalize",
+    "F5_trailing_unit",
+    "F8_date_format",
+    "U1_unit_convert",
+    "U2_unit_mismatch",
+    "S1_header_row",
+    "S2_row_width",
+    "D1_exact_dup",
+    "D2_near_dup",
+    "O1_out_of_bounds",
+    "O2_outlier",
+    "M1_missing_blank",
+    "M2_not_detected",
+    "M3_below_loq",
+    "M4_sentinel"
+  ],
+  "status_labels": {
+    "OK": "真实值（含真值 0），可用于统计",
+    "MISSING": "缺失：空白/占位/哨兵码，原因未知",
+    "NOT_DETECTED": "删失：未检出，绝不等于 0",
+    "BELOW_LOD": "删失：低于检出/定量限，数值不可知"
+  },
+  "unit_factors": {
+    "note": "只收 10 的整数次幂因子，换算用 decimal 精确乘法；mW 与 MW 大小写敏感，永不互换。",
+    "concentration_mass": {
+      "canonical": "mg/L",
+      "units": {
+        "mg/l": "1",
+        "mg l-1": "1",
+        "ppm": "1",
+        "ug/ml": "1",
+        "mcg/ml": "1",
+        "g/m3": "1",
+        "mg/kg": "1",
+        "ug/l": "0.001",
+        "mcg/l": "0.001",
+        "ng/ml": "0.001",
+        "mg/ml": "1000",
+        "g/l": "1000",
+        "ng/l": "0.000001",
+        "pg/ml": "0.000001"
+      }
+    },
+    "concentration_molar": {
+      "canonical": "mol/L",
+      "units": {
+        "mol/l": "1",
+        "m": "1",
+        "mmol/l": "0.001",
+        "mm": "0.001",
+        "umol/l": "0.000001",
+        "um": "0.000001",
+        "nmol/l": "0.000000001",
+        "nm": "0.000000001"
+      }
+    },
+    "power": {
+      "canonical": "W",
+      "case_sensitive": true,
+      "units": {
+        "W": "1",
+        "kW": "1000",
+        "MW": "1000000",
+        "mW": "0.001",
+        "GW": "1000000000"
+      }
+    },
+    "mass": {
+      "canonical": "g",
+      "units": {
+        "g": "1",
+        "kg": "1000",
+        "mg": "0.001",
+        "ug": "0.000001",
+        "mcg": "0.000001",
+        "ng": "0.000000001"
+      }
+    },
+    "volume": {
+      "canonical": "L",
+      "units": {
+        "l": "1",
+        "ml": "0.001",
+        "ul": "0.000001",
+        "mcl": "0.000001",
+        "cm3": "0.001"
+      }
+    },
+    "length": {
+      "canonical": "m",
+      "units": {
+        "m": "1",
+        "km": "1000",
+        "cm": "0.01",
+        "mm": "0.001",
+        "um": "0.000001",
+        "nm": "0.000000001"
+      }
+    },
+    "time": {
+      "canonical": "s",
+      "units": {
+        "s": "1",
+        "sec": "1",
+        "min": "60",
+        "h": "3600",
+        "hr": "3600",
+        "d": "86400",
+        "day": "86400"
+      }
+    },
+    "dimensionless": {
+      "canonical": "%",
+      "units": {
+        "%": "1",
+        "pct": "1",
+        "percent": "1",
+        "permille": "0.1"
+      }
+    }
+  },
+  "missing_tokens": {
+    "missing_blank": [
+      "",
+      "na",
+      "n/a",
+      "n.a.",
+      "n.a",
+      "nan",
+      "null",
+      "none",
+      "nil",
+      "nr",
+      "n.r.",
+      "-",
+      "--",
+      "---",
+      ".",
+      "?",
+      "缺",
+      "缺失",
+      "未填",
+      "无",
+      "空白",
+      "未知",
+      "not available",
+      "not reported",
+      "不可用"
+    ],
+    "not_detected": [
+      "nd",
+      "n.d.",
+      "nd.",
+      "n.d",
+      "n/d",
+      "not detected",
+      "not-detected",
+      "notdetected",
+      "未检出",
+      "未检测",
+      "未测"
+    ],
+    "below_lod": [
+      "bdl",
+      "bql",
+      "<lod",
+      "<loq",
+      "<dl",
+      "<mdl",
+      "below lod",
+      "below loq",
+      "低于检出限",
+      "低于定量限",
+      "trace",
+      "tr"
+    ],
+    "sentinel_candidates": [
+      "-999",
+      "-9999",
+      "-99",
+      "9999",
+      "99999",
+      "999999",
+      "-99999",
+      "1e99",
+      "-1e99"
+    ],
+    "explicit_zero_keep": [
+      "0",
+      "0.0",
+      "0.00",
+      "0.000",
+      "nd(0)",
+      "n.d.(0)"
+    ],
+    "note": "哨兵码仅在超出字段声明边界或字段未声明边界时算缺失；显式 0 永不转缺失。"
+  },
+  "date_formats": [
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%Y.%m.%d",
+    "%d-%b-%y",
+    "%d-%b-%Y",
+    "%d %b %Y",
+    "%b %d, %Y"
+  ],
+  "excel_serial_range": [
+    40000,
+    60000
+  ],
+  "iqr_multiplier": 3.0,
+  "numeric_column_threshold": 0.8,
+  "date_column_threshold": 0.6
+}
