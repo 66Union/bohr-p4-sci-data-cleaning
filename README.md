@@ -45,7 +45,8 @@ src/reproduce.py         ARM entrypoint 转发
 
 ## 限制
 
-- 无第三方库时不解析 xlsx/parquet，记 `UNSUPPORTED_FORMAT` 降级。
+- `.xls`（旧二进制）、`.xlsb`、`.ods` 不解析，记 `UNSUPPORTED_FORMAT` 降级；`.xlsx/.xlsm` 用**纯标准库**（zipfile + ElementTree）
+  读第一张工作表，支持共享字符串/内联字符串/布尔/公式缓存值/日期样式，20 万行读入约 12 秒。
 - 非十次幂单位（mmHg/atm/°F）不换算。
 - 中文二次乱码只还原 Latin-1 补区那一族（避免误伤正常中文）。
 

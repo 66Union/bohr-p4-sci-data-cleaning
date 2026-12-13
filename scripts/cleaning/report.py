@@ -657,7 +657,8 @@ def workorder_trace(inp: Any, res: _engine.CleanResult) -> List[dict]:
                     "rule_ids": "; ".join(rule_ids) if rule_ids else "-",
                     "fields": "; ".join(fields) if fields else "all",
                     "rows_affected": rows_affected,
-                    "artifact": "change_log.csv" if rows_affected else "-",
+                    "artifact": ("change_log.csv" if rows_affected
+                                 else ("rules_effective.json" if rule_ids else "-")),
                     "status": str(it.get("status") or "unaddressed"),
                 }
             )

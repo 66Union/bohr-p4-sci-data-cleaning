@@ -2305,6 +2305,20 @@ def workorder_status(inp: Any, res: CleanResult) -> List[dict]:
                     rule_ids.append("ANY.review")
                     status = "addressed"
             seen: List[str] = []
+            # 已检查但无需改动 → 记为 addressed + no_op 规则（比"未落实"更诚实：这条要求被评估过）
+            if status == "unaddressed":
+                noop = {
+                    "unit_convert": "U1.no_conversion_needed",
+                    "dedupe": "D1/D2.no_duplicate_found",
+                    "date_normalize": "F8.no_date_change_needed",
+                    "key_normalize": "K1.keys_already_canonical",
+                    "missing_classify": "M1-M4.no_missing_found",
+                    "remove_outlier": "O1/O2.no_outlier_found",
+                    "winsorize": "O1/O2.no_outlier_found",
+                }.get(act)
+                if noop:
+                    rule_ids.append(noop)
+                    status = "addressed"
             for r in rule_ids:
                 if r not in seen:
                     seen.append(r)

@@ -16,9 +16,12 @@
 from __future__ import annotations
 
 import csv
+import datetime
 import io as _io
 import json
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -30,6 +33,7 @@ __all__ = [
     "discover",
     "read_text_any",
     "read_table",
+    "read_xlsx",
     "decode_bytes",
     "sniff_delimiter",
     "parse_dictionary",
@@ -86,6 +90,8 @@ _LATIN1_ONLY = re.compile("^[\t\n\r\x20-\x7e\u00a0-\u00ff]*$")
 
 DATA_SUFFIXES = (".csv", ".tsv", ".tab", ".psv", ".txt", ".dat")
 SHEET_SUFFIXES = (".xlsx", ".xls", ".xlsm", ".xlsb", ".ods")
+# 纯标准库能解的是 OOXML 容器（xlsx / xlsm 同一套 zip+XML 结构）；.xls(BIFF) / .xlsb / .ods 不尝试
+XLSX_SUFFIXES = (".xlsx", ".xlsm")
 TEXT_MATERIAL_SUFFIXES = (".md", ".txt", ".json", ".yaml", ".yml", ".tsv", ".csv")
 
 _DICT_HINTS = ("dictionary", "dict", "datadict", "data_dictionary", "schema", "fields", "数据字典", "字段说明", "变量说明", "字段定义")
@@ -347,6 +353,392 @@ def read_table(path: Path) -> Optional[Table]:
         )
     except Exception:
         return None
+
+
+# --------------------------------------------------------------------------
+# xlsx / xlsm（OOXML）：纯标准库最小读取
+# --------------------------------------------------------------------------
+# 只用 zipfile + xml.etree.ElementTree；sharedStrings.xml 与工作表都走 iterparse
+# 流式解析（不把 200MB XML 一次 read().decode() 成大字符串）。任何失败都返回空
+# 结构 + warning 文本，绝不抛异常。
+
+_XLSX_MAX_COL = 1024            # 整列套格式会造出 XFD 级稀疏单元格：超宽列忽略
+_BUILTIN_DATE_FMT = frozenset(tuple(range(14, 23)) + (45, 46, 47))
+_FMT_QUOTED = re.compile(r'"[^"]*"')
+_FMT_BRACKET = re.compile(r"\[[^\]]*\]")
+_FMT_ESCAPED = re.compile(r"\\.")
+_LOCAL_CACHE: Dict[str, str] = {}   # '{ns}row' → 'row'：热路径上重复 100 万次，缓存后只剩一次字典查
+
+
+def _xlsx_local(tag: Any) -> str:
+    """'{ns}row' → 'row'（带小缓存，工作表里命名空间标签只有十几种）。"""
+    try:
+        s = str(tag or "")
+        hit = _LOCAL_CACHE.get(s)
+        if hit is not None:
+            return hit
+        v = s.split("}", 1)[1] if s[:1] == "{" else s
+        if len(_LOCAL_CACHE) < 64:
+            _LOCAL_CACHE[s] = v
+        return v
+    except Exception:
+        return ""
+
+
+def _xlsx_col_index(ref: Any) -> int:
+    """单元格引用 'B12' → 1（0 起）；没有列字母返回 -1。"""
+    try:
+        n = 0
+        letters = 0
+        for ch in str(ref or ""):
+            if "A" <= ch <= "Z":
+                n = n * 26 + (ord(ch) - 64)
+            elif "a" <= ch <= "z":
+                n = n * 26 + (ord(ch) - 96)
+            else:
+                break
+            letters += 1
+        if letters == 0:
+            return -1
+        return n - 1
+    except Exception:
+        return -1
+
+
+def _xlsx_fmt_is_date(code: Any) -> bool:
+    """自定义 numFmt 是否日期格式。
+
+    去掉引号字面量、方括号段（[Red] / [$-409] / [h]）与转义字符后，含 y 或 d
+    才算日期——hh:mm:ss 这类纯时间格式不含 y/d，仍按数值/文本处理。
+    """
+    try:
+        c = str(code or "")
+        if not c:
+            return False
+        c = _FMT_QUOTED.sub("", c)
+        c = _FMT_BRACKET.sub("", c)
+        c = _FMT_ESCAPED.sub("", c)
+        c = c.lower()
+        return ("y" in c) or ("d" in c)
+    except Exception:
+        return False
+
+
+def _xlsx_styles(zf: zipfile.ZipFile) -> Tuple[List[str], Dict[str, str]]:
+    """→ (cellXfs 每格的 numFmtId, {numFmtId: formatCode})；读不到返回 ([], {})。"""
+    xf_ids: List[str] = []
+    custom: Dict[str, str] = {}
+    try:
+        raw = zf.read("xl/styles.xml")
+    except Exception:
+        return xf_ids, custom
+    try:
+        root = ET.fromstring(raw)
+    except Exception:
+        return xf_ids, custom
+    try:
+        for el in root.iter():
+            if _xlsx_local(el.tag) == "numFmt":
+                fid = str(el.get("numFmtId") or "").strip()
+                if fid:
+                    custom[fid] = str(el.get("formatCode") or "")
+        for el in root.iter():
+            if _xlsx_local(el.tag) != "cellXfs":
+                continue
+            for xf in list(el):
+                if _xlsx_local(xf.tag) == "xf":
+                    xf_ids.append(str(xf.get("numFmtId") or "").strip())
+            break
+    except Exception:
+        return xf_ids, custom
+    return xf_ids, custom
+
+
+def _xlsx_is_date_cell(style_idx: Any, xf_ids: List[str], custom: Dict[str, str]) -> bool:
+    """单元格样式索引 → 是否日期格式（内置 14–22/45–47，或自定义 code 含 y/d）。"""
+    try:
+        i = int(str(style_idx or "").strip())
+    except Exception:
+        return False
+    if i < 0 or i >= len(xf_ids):
+        return False
+    fid = xf_ids[i]
+    if not fid:
+        return False
+    try:
+        if int(fid) in _BUILTIN_DATE_FMT:
+            return True
+    except Exception:
+        pass
+    return _xlsx_fmt_is_date(custom.get(fid, ""))
+
+
+def _xlsx_serial_to_date(text: Any, date1904: bool = False) -> str:
+    """Excel 日期序列号 → 'YYYY-MM-DD'；非数值原样返回。
+
+    1900 系统：序列 1 = 1900-01-01；序列 60 是 Lotus 闰年幽灵日，落 1900-02-28。
+    """
+    try:
+        f = float(str(text).strip())
+    except Exception:
+        return str(text)
+    try:
+        if date1904:
+            base = datetime.datetime(1904, 1, 1)
+            days = f
+        elif int(f) == 60:
+            return "1900-02-28"
+        elif f < 60:
+            base = datetime.datetime(1899, 12, 31)
+            days = f
+        else:
+            base = datetime.datetime(1899, 12, 30)
+            days = f
+        return (base + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    except Exception:
+        return str(text)
+
+
+def _xlsx_shared_strings(zf: zipfile.ZipFile) -> List[str]:
+    """逐 <si> 流式收集共享字符串（<r><t> 多段拼接）；缺失/损坏返回已收集部分。"""
+    out: List[str] = []
+    try:
+        with zf.open("xl/sharedStrings.xml") as fh:
+            root = None
+            for event, elem in ET.iterparse(fh, events=("start", "end")):
+                if root is None:
+                    root = elem
+                if event != "end" or _xlsx_local(elem.tag) != "si":
+                    continue
+                parts: List[str] = []
+                for t in elem.iter():
+                    if _xlsx_local(t.tag) == "t":
+                        parts.append(t.text or "")
+                out.append("".join(parts))
+                elem.clear()
+                if root is not None and len(out) % 2048 == 0:
+                    try:
+                        root.clear()
+                    except Exception:
+                        pass
+    except Exception:
+        return out
+    return out
+
+
+def _xlsx_date1904(zf: zipfile.ZipFile) -> bool:
+    """workbookPr date1904="1"（Mac 1904 日期系统）。"""
+    try:
+        root = ET.fromstring(zf.read("xl/workbook.xml"))
+        for el in root.iter():
+            if _xlsx_local(el.tag) == "workbookPr":
+                return str(el.get("date1904") or "").strip().lower() in ("1", "true")
+    except Exception:
+        return False
+    return False
+
+
+def _xlsx_sheet_path(zf: zipfile.ZipFile) -> str:
+    """优先 xl/worksheets/sheet1.xml；否则按 workbook.xml 第一个 sheet 的 r:id → rels。"""
+    try:
+        names = set(zf.namelist())
+    except Exception:
+        return ""
+    if "xl/worksheets/sheet1.xml" in names:
+        return "xl/worksheets/sheet1.xml"
+
+    rid = ""
+    try:
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        for el in wb.iter():
+            if _xlsx_local(el.tag) != "sheet":
+                continue
+            for k, v in el.attrib.items():
+                if _xlsx_local(k) == "id" and str(v).strip():
+                    rid = str(v).strip()
+                    break
+            break
+    except Exception:
+        rid = ""
+
+    if rid:
+        try:
+            rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for el in rels.iter():
+                if _xlsx_local(el.tag) != "Relationship":
+                    continue
+                if str(el.get("Id") or "").strip() != rid:
+                    continue
+                tgt = str(el.get("Target") or "").strip()
+                if not tgt:
+                    continue
+                if tgt.startswith("/"):
+                    cand = tgt.lstrip("/")
+                elif tgt.startswith("xl/"):
+                    cand = tgt
+                else:
+                    cand = "xl/" + tgt.lstrip("/")
+                cand = cand.replace("/./", "/")
+                if cand in names:
+                    return cand
+        except Exception:
+            pass
+    cands = sorted(n for n in names if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+    return cands[0] if cands else ""
+
+
+def _xlsx_cell_text(cell: Any, shared: List[str], xf_ids: List[str],
+                    custom: Dict[str, str], date1904: bool) -> str:
+    """单个 <c> → 文本。公式只取 <v> 缓存值；日期样式转 ISO。"""
+    try:
+        ctype = str(cell.get("t") or "").strip()
+        val: Optional[str] = None
+        inline: List[str] = []
+        for ch in cell:
+            lt = _xlsx_local(ch.tag)
+            if lt == "v":
+                val = ch.text if ch.text is not None else ""
+            elif lt == "is":
+                for t in ch.iter():
+                    if _xlsx_local(t.tag) == "t":
+                        inline.append(t.text or "")
+        if ctype == "inlineStr":
+            return "".join(inline)
+        if ctype == "s":
+            try:
+                idx = int(str(val if val is not None else "").strip())
+            except Exception:
+                return ""
+            if 0 <= idx < len(shared):
+                return shared[idx]
+            return ""
+        if val is None:
+            return ""
+        raw = str(val)
+        if ctype == "b":
+            s = raw.strip()
+            if s in ("1", "true", "TRUE"):
+                return "TRUE"
+            if s in ("0", "false", "FALSE"):
+                return "FALSE"
+            return s
+        if ctype in ("str", "e", "d"):
+            return raw
+        if _xlsx_is_date_cell(cell.get("s"), xf_ids, custom):
+            return _xlsx_serial_to_date(raw, date1904)
+        return raw
+    except Exception:
+        return ""
+
+
+def _xlsx_sheet_rows(zf: zipfile.ZipFile, sheet_path: str, shared: List[str],
+                     xf_ids: List[str], custom: Dict[str, str], date1904: bool
+                     ) -> Tuple[List[str], List[List[str]], List[int]]:
+    """流式读工作表 → (header, rows, line_offsets)，行号用 <row r="N"> 的真实 N。"""
+    by_row: Dict[int, List[str]] = {}
+    max_col = -1
+    row_no = 0
+    seen = 0
+    with zf.open(sheet_path) as fh:
+        root = None
+        for event, elem in ET.iterparse(fh, events=("start", "end")):
+            if root is None:
+                root = elem
+            if event != "end" or _xlsx_local(elem.tag) != "row":
+                continue
+            try:
+                rn = int(str(elem.get("r") or "").strip())
+            except Exception:
+                rn = row_no + 1
+            row_no = rn
+            cells: Dict[int, str] = {}
+            seq = -1
+            for ch in elem:
+                if _xlsx_local(ch.tag) != "c":
+                    continue
+                ci = _xlsx_col_index(ch.get("r"))
+                if ci < 0:
+                    ci = seq + 1       # 无 r 属性：按出现顺序补列号
+                if ci >= _XLSX_MAX_COL:
+                    continue
+                seq = ci
+                cells[ci] = _xlsx_cell_text(ch, shared, xf_ids, custom, date1904)
+            if cells:
+                width = max(cells) + 1
+                row = [""] * width
+                for ci, value in cells.items():
+                    row[ci] = value
+                by_row[rn] = row
+                if width - 1 > max_col:
+                    max_col = width - 1
+            else:
+                by_row[rn] = []
+            seen += 1
+            elem.clear()
+            if root is not None and seen % 2048 == 0:
+                try:
+                    root.clear()       # 防止 20 万行把整棵 XML 树留在内存里
+                except Exception:
+                    pass
+
+    nums = sorted(by_row)
+    header_no = -1
+    for rn in nums:
+        if any(str(c).strip() for c in by_row[rn]):
+            header_no = rn
+            break
+    if header_no < 0:
+        return [], [], []
+    width = max_col + 1
+    header = list(by_row.get(header_no) or [])
+    header += [""] * (width - len(header))
+    last = nums[-1]
+    rows: List[List[str]] = []
+    offsets: List[int] = []
+    for rn in range(header_no + 1, last + 1):
+        row = list(by_row.get(rn) or [])
+        if len(row) < width:
+            row += [""] * (width - len(row))
+        rows.append(row[:width])
+        offsets.append(rn)
+    return header, rows, offsets
+
+
+def read_xlsx(path: Path) -> Tuple[List[str], List[List[str]], List[int], str]:
+    """读 .xlsx / .xlsm 的第一张工作表。
+
+    返回 (header, rows, line_offsets, warnings_text)：
+      * header / rows 是**原文**（表头清洗交给调用方，便于留 HEADER_FIX 证据）；
+      * line_offsets 是表内真实行号（`<row r="12">` → 12）；
+      * 任何失败都不抛异常：返回 ([], [], [], 原因)，原因写进 warnings_text。
+    """
+    try:
+        p = Path(path)
+    except Exception:
+        return [], [], [], "路径无法解析"
+    try:
+        if not p.is_file():
+            return [], [], [], "文件不存在"
+        with zipfile.ZipFile(str(p), "r") as zf:
+            shared = _xlsx_shared_strings(zf)
+            xf_ids, custom = _xlsx_styles(zf)
+            date1904 = _xlsx_date1904(zf)
+            sheet_path = _xlsx_sheet_path(zf)
+            if not sheet_path:
+                return [], [], [], "未找到工作表（xl/worksheets/*.xml 缺失）"
+            header, rows, offsets = _xlsx_sheet_rows(
+                zf, sheet_path, shared, xf_ids, custom, date1904
+            )
+        if not header:
+            return [], [], [], "工作表为空（无表头行）"
+        return header, rows, offsets, ""
+    except zipfile.BadZipFile:
+        return [], [], [], "不是有效的 xlsx（zip 容器损坏）"
+    except (KeyError, zipfile.LargeZipFile) as exc:
+        return [], [], [], "xlsx 结构异常：%s" % type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 - 契约：解析器不抛异常
+        msg = " ".join(str(exc).split())[:80]
+        return [], [], [], "解析失败：%s: %s" % (type(exc).__name__, msg)
 
 
 # --------------------------------------------------------------------------
@@ -1390,8 +1782,11 @@ def discover(input_dir: Path, case_path: Optional[Path] = None) -> Inputs:
                 data_candidates.append(p)
 
         for p in sheet_candidates:
+            if p.suffix.lower() in XLSX_SUFFIXES:
+                continue  # xlsx/xlsm 下面按表解析，解析失败才降级
             warnings.append(
-                "degradation: UNSUPPORTED_FORMAT %s（纯标准库无 xlsx 读取能力，已跳过；请另存为 csv/tsv）" % p.name
+                "degradation: UNSUPPORTED_FORMAT %s（纯标准库不解 %s 二进制工作簿，已跳过；"
+                "请另存为 csv/tsv 或 xlsx）" % (p.name, p.suffix.lower())
             )
 
         # 读表
@@ -1410,8 +1805,34 @@ def discover(input_dir: Path, case_path: Optional[Path] = None) -> Inputs:
                     "ENCODING: %s 以 %s 回退解码（degraded）；建议核对原始编码" % (t.name, t.encoding)
                 )
             tables.append(t)
+
+        # xlsx / xlsm：第一张工作表当成一张 Table（纯标准库解析，失败回落 UNSUPPORTED_FORMAT）
+        for p in sheet_candidates:
+            if p.suffix.lower() not in XLSX_SUFFIXES:
+                continue
+            x_header, x_rows, x_offsets, x_warn = read_xlsx(p)
+            if not x_header:
+                warnings.append(
+                    "degradation: UNSUPPORTED_FORMAT %s（xlsx 解析失败：%s；已跳过；"
+                    "请另存为 csv/tsv）" % (p.name, x_warn or "空工作表")
+                )
+                continue
+            raw_header = [str(c) for c in x_header]
+            tables.append(
+                Table(
+                    path=p,
+                    name=p.name,
+                    encoding="xlsx",
+                    encoding_degraded=False,
+                    delimiter="\t",
+                    header=[clean_header_cell(c) for c in raw_header],
+                    rows=x_rows,
+                    line_offsets=x_offsets,
+                    header_raw=raw_header,
+                )
+            )
         if not tables:
-            warnings.append("TABLE: 未发现可解析的数据表（csv/tsv）")
+            warnings.append("TABLE: 未发现可解析的数据表（csv/tsv/xlsx）")
 
         # 字典
         fields: List[FieldSpec] = []

@@ -38,6 +38,11 @@ except Exception:  # pragma: no cover - 只在包被截断时触发
     c_io = c_engine = c_report = None  # type: ignore
     IMPORT_ERROR = traceback.format_exc(limit=2)
 
+try:  # 多表能力：单独导入，坏了也不影响主流程
+    from cleaning import multitable as c_multitable  # type: ignore
+except Exception:  # pragma: no cover
+    c_multitable = None  # type: ignore
+
 VERSION = "1.0.0"
 CONTRACT_STATUS = ("ok", "partial", "insufficient_evidence", "input_error")
 
@@ -274,11 +279,29 @@ def run(case_path: Path, input_dir: Path, out_dir: Path, work_dir: Path, row_cap
     except Exception:
         errors.append({"code": "ARTIFACT_WRITE_FAILED", "message": traceback.format_exc(limit=3)})
 
-    # ---- 4. 断言 / 报告 / 对照 / 工单追溯
-    checks = {"checks": [], "passed": 0, "total": 0}
+    # ---- 3.5 多表：主表之外的表各自清洗；能按主键对齐就左连接进主表
     report_numbers: dict = {}
+    mt_result: dict = {}
+    mt_cols = len(res.header or [])
     try:
         report_numbers = c_report.collect_numbers(inp, res)
+    except Exception:
+        report_numbers = {}
+    try:
+        if c_multitable is not None:
+            mt_result = c_multitable.extend(inp, res, out_dir, report_numbers)
+            if mt_result.get("artifacts"):
+                paths.update(mt_result["artifacts"])
+            for mt_note in (mt_result.get("notes") or [])[:8]:
+                degradations.append({"code": "MULTITABLE_NOTE", "message": str(mt_note)[:300]})
+    except Exception:
+        degradations.append({"code": "MULTITABLE_FAILED", "message": traceback.format_exc(limit=2)})
+
+    # ---- 4. 断言 / 报告 / 对照 / 工单追溯
+    checks = {"checks": [], "passed": 0, "total": 0}
+    try:
+        if not report_numbers or len(res.header or []) != mt_cols:   # 多表并列后列数变了 → 重算
+            report_numbers = c_report.collect_numbers(inp, res)
         checks = c_report.assertions(inp, res, report_numbers)
         _write_text(out_dir / "quality_report.md", c_report.quality_md(inp, res, checks, report_numbers))
         _write_text(out_dir / "quality_report.json", json.dumps(
@@ -307,6 +330,36 @@ def run(case_path: Path, input_dir: Path, out_dir: Path, work_dir: Path, row_cap
         paths["rules"] = "rules_effective.json"
     except Exception:
         degradations.append({"code": "WORKORDER_TRACE_FAILED", "message": traceback.format_exc(limit=2)})
+
+    # ---- 4.5 契约声明的文件名优先：契约里写 cleaned_data.csv，就额外落一份同名副本
+    try:
+        alias_map = {"cleaned": "cleaned", "report": "report", "issues": "issues",
+                     "changes": "changes", "assertions": "assertions", "duplicates": "changes",
+                     "missing": "issues", "units": "changes", "stats": "report"}
+        for key, declared in (contract or {}).items():
+            if not isinstance(declared, str):
+                continue
+            name = declared.strip()
+            if not name or "." not in name or len(name) > 80 or "/" in name or "\\" in name:
+                continue
+            kind = _classify_key(key)
+            slot = alias_map.get(kind or "")
+            src_name = paths.get(slot or "")
+            if not src_name:
+                continue
+            src = out_dir / src_name
+            dst = out_dir / name
+            if src.exists() and dst != src:
+                try:
+                    dst.write_bytes(src.read_bytes())
+                    degradations.append({"code": "CONTRACT_FILENAME_ALIAS",
+                                         "message": f"{src_name} 同时落为契约声明的 {name}"})
+                    # 让反射出来的字段值指向契约声明的名字
+                    paths[slot] = name
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
     # ---- 5. 组装 result.json（契约反射 + 内联证据，评委主要读这个文件）
     counts = {
@@ -371,6 +424,8 @@ def run(case_path: Path, input_dir: Path, out_dir: Path, work_dir: Path, row_cap
     result["outliers"] = facts["outliers"]
     result["comparison"] = comparison
     result["workorder"] = wo_trace
+    result["tables"] = mt_result.get("tables") or []
+    result["join_report"] = mt_result.get("join_report") or {}
     result["sources"] = [{"file": t.name, "sha256": _sha256(t.path), "encoding": t.encoding,
                           "rows": len(t.rows)} for t in inp.tables]
     result["uncertainty"] = (uncertainty + list(getattr(res, "notes", []) or []))[:40]
